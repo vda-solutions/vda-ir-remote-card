@@ -101,6 +101,41 @@ The remote automatically shows relevant controls based on your device type:
 ### HDMI Matrix Integration
 If your device is linked to an HDMI matrix, the remote shows a compact header with power button and input dropdown for quick control.
 
+### Now Playing
+When a card's source is a Home Assistant media player (a DirecTV box, Apple TV, Roku, etc.),
+the remote shows a compact strip with the current title, channel, and artwork where the
+source provides one.
+
+This requires the source device to have `media_player_entity_id` set, and it only appears
+once the card has resolved a source — for matrix-fed devices that means an input mapped to
+that source is selected. Devices with no media player mapped show nothing.
+
+### Dynamic Power Button
+Serial devices that expose a `query_power` command show a single power button reflecting the
+device's real state — "<Name> Off" while it is on, "<Name> On" while it is off.
+
+This needs a **response pattern** on the `query_power` command so the integration can parse
+the device's reply into a `power` state. Without one, power state stays `unknown` and the card
+falls back to separate On and Off buttons, which always work.
+
+Example for Epson projectors (ESC/VP21 — `PWR?` replies `PWR=01`):
+
+```json
+{
+  "pattern": "PWR=(\\d+)",
+  "state_key": "power",
+  "value_group": 1,
+  "value_map": {"00": "off", "01": "on", "02": "on",
+                "03": "off", "04": "off", "05": "off"}
+}
+```
+
+`02` is warmup and `03` cooldown, so the button stays honest mid-transition.
+
+> **Note:** the integration builds serial coordinators once and does not rebuild them on a
+> config-entry reload, so adding or changing a response pattern requires a full Home Assistant
+> restart before it takes effect.
+
 ### Quick Buttons
 Configure quick access buttons in the card editor. Select from available commands in your device profile using the checkbox interface.
 
@@ -114,6 +149,22 @@ Large buttons with visual feedback make it easy to use on tablets and phones. Al
 - At least one controlled device configured via the Admin Card
 
 ## Changelog
+
+### v1.9.21
+- Serial devices with `query_power` no longer show a single power button hardwired to `power_on`
+  when live power state is unavailable — the no-state, disconnected, and unknown cases now render
+  explicit On and Off buttons, so a projector can always be switched off
+- The state-driven toggle is unchanged when power state is actually known
+
+### v1.9.19
+- **Now Playing** - show title, channel, and artwork for HA media player sources
+- Fixed the direct device-select path reading `media_player_entity` instead of the
+  integration's `media_player_entity_id`, which left the entity unresolved
+- Escape media title, channel, and artwork URL before rendering
+
+### v1.9.16
+- Single state-driven power button for serial devices that expose `query_power`
+  (see [Dynamic Power Button](#dynamic-power-button) — needs a response pattern configured)
 
 ### v2.0.0
 - **Global Favorites** - Channel presets shared across all DTV sources
