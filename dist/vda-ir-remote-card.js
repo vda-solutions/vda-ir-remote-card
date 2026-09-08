@@ -1,7 +1,7 @@
 /**
  * VDA IR Remote Card
  * A custom Lovelace card for controlling IR devices
- * @version 1.9.19
+ * @version 1.9.21
  */
 
 // Global data cache - shared across all card instances to avoid duplicate API calls
@@ -3478,18 +3478,33 @@ class VDAIRRemoteCard extends HTMLElement {
     }
   }
 
+  _renderQuickPowerPair() {
+    // Fallback when live power state is unavailable: give both explicit controls
+    // rather than a single button that can only ever power on.
+    const label = this._getShortName(this._serialDevice.name);
+    const has = id => (this._serialCommands || []).some(c => c.command_id === id);
+    return `
+      ${has('power_on') ? `
+        <button class="quick-btn power compact labeled ${this._lastSent === 'power_on' ? 'sent' : ''}"
+                data-serial-command="power_on" title="Power On ${this._serialDevice.name}">
+          ${this._getCommandIcon('power')}<span class="btn-label">${label} On</span>
+        </button>` : ''}
+      ${has('power_off') ? `
+        <button class="quick-btn power compact labeled ${this._lastSent === 'power_off' ? 'sent' : ''}"
+                data-serial-command="power_off" title="Power Off ${this._serialDevice.name}">
+          ${this._getCommandIcon('power_off')}<span class="btn-label">${label} Off</span>
+        </button>` : ''}
+    `;
+  }
+
   _renderQuickDynamicPowerButton() {
     const deviceLabel = this._getShortName(this._serialDevice.name);
     if (!this._serialDeviceState) {
-      return `<button class="quick-btn power-dynamic-quick compact labeled querying" disabled title="Checking ${this._serialDevice.name}...">
-                ${this._getCommandIcon('power')}<span class="btn-label">${deviceLabel}</span>
-              </button>`;
+      return this._renderQuickPowerPair();
     }
     const { power, connected } = this._serialDeviceState;
     if (!connected) {
-      return `<button class="quick-btn power-dynamic-quick compact labeled disconnected" disabled title="${this._serialDevice.name} disconnected">
-                ${this._getCommandIcon('power')}<span class="btn-label">${deviceLabel}</span>
-              </button>`;
+      return this._renderQuickPowerPair();
     }
     if (power === 'on') {
       return `<button class="quick-btn power-dynamic-quick compact labeled power-off ${this._lastSent === 'power_off' ? 'sent' : ''}"
@@ -3502,11 +3517,8 @@ class VDAIRRemoteCard extends HTMLElement {
                 ${this._getCommandIcon('power')}<span class="btn-label">${deviceLabel} On</span>
               </button>`;
     } else {
-      // Unknown state - show default power button
-      return `<button class="quick-btn power compact labeled ${this._lastSent === 'power_on' ? 'sent' : ''}"
-                      data-serial-command="power_on" title="Power ${this._serialDevice.name}">
-                ${this._getCommandIcon('power')}<span class="btn-label">${deviceLabel}</span>
-              </button>`;
+      // No parsed power state - fall back to both explicit buttons
+      return this._renderQuickPowerPair();
     }
   }
 
@@ -4369,4 +4381,4 @@ window.customCards.push({
   documentationURL: 'https://github.com/vda-solutions/vda-ir-control',
 });
 
-console.info('%c VDA IR REMOTE CARD %c v1.9.19 ', 'color:#fff;background:#03a9f4;font-weight:700', 'color:#03a9f4;background:#222');
+console.info('%c VDA IR REMOTE CARD %c v1.9.21 ', 'color:#fff;background:#03a9f4;font-weight:700', 'color:#03a9f4;background:#222');
