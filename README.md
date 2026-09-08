@@ -166,7 +166,9 @@ Large buttons with visual feedback make it easy to use on tablets and phones. Al
 - Single state-driven power button for serial devices that expose `query_power`
   (see [Dynamic Power Button](#dynamic-power-button) — needs a response pattern configured)
 
-### v2.0.0
+### v1.9.x
+_Filed under a "v2.0.0" heading that was never released; these shipped across the 1.9.x releases._
+
 - **Global Favorites** - Channel presets shared across all DTV sources
 - **In-card Favorites Editor** - Add, edit, and delete favorites directly from the remote
 - **Cross-card Sync** - Favorites update instantly across all remote cards
