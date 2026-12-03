@@ -2202,6 +2202,82 @@ class VDAIRRemoteCard extends HTMLElement {
           background: var(--primary-color);
           color: white;
         }
+
+        /* ---- Phones, split view and portrait tablets: stack the remote ---- */
+        /* Landscape tablets and desktops are wider than this and keep the */
+        /* three-column layout unchanged.                                  */
+        @media (max-width: 700px), (max-width: 900px) and (orientation: portrait) {
+          .card-header {
+            flex-wrap: wrap;
+            row-gap: 8px;
+          }
+          .device-name {
+            white-space: nowrap;
+          }
+          .matrix-input-select,
+          .matrix-input-select.compact {
+            min-width: 0;
+            max-width: none;
+            flex: 1 1 110px;
+            margin-right: 0;
+          }
+          .modal-overlay {
+            align-items: flex-start;
+            overflow-y: auto;
+            -webkit-overflow-scrolling: touch;
+            padding: 8px 0;
+            box-sizing: border-box;
+          }
+          .modal {
+            width: calc(100vw - 16px);
+            max-width: none;
+            max-height: none;
+            overflow: visible;
+            padding: 12px;
+            margin: 0 auto;
+            box-sizing: border-box;
+          }
+          .remote-main-area {
+            flex-direction: column;
+          }
+          .remote-col-left,
+          .remote-col-right {
+            flex: 0 0 auto;
+            width: 100%;
+          }
+          .power-buttons-col,
+          .input-buttons-col {
+            flex-direction: row;
+            flex-wrap: wrap;
+          }
+          .power-buttons-col .btn,
+          .input-buttons-col .btn {
+            width: auto;
+            flex: 1 1 30%;
+            min-height: 40px;
+          }
+          .center-top-row,
+          .center-bottom-row {
+            flex-wrap: wrap;
+          }
+          .center-top-row > .remote-section,
+          .center-bottom-row > .remote-section {
+            flex: 1 1 260px;
+          }
+          .remote-col-right .channel-list-compact {
+            flex-direction: row;
+            flex-wrap: wrap;
+            overflow: visible;
+          }
+          .remote-col-right .channel-btn-compact {
+            flex: 1 1 30%;
+          }
+          .vol-chan-grid .btn,
+          .numpad .btn,
+          .nav-buttons-grid .btn {
+            min-height: 44px;
+          }
+        }
       </style>
 
       <ha-card>
