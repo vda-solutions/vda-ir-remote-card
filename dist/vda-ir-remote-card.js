@@ -1,7 +1,7 @@
 /**
  * VDA IR Remote Card
  * A custom Lovelace card for controlling IR devices
- * @version 1.9.21
+ * @version 1.9.22
  */
 
 // Global data cache - shared across all card instances to avoid duplicate API calls
@@ -40,6 +40,31 @@ const VDADataCache = {
     this._data = {};
   }
 };
+
+// Authenticated fetch for the integration's REST API.
+// Reading hass.auth.data.access_token directly breaks once the token expires
+// (kiosks left open for hours), so refresh it first and retry once on a 401.
+async function vdaFetch(hass, url, options = {}) {
+  const auth = hass && hass.auth;
+  const withAuth = () => ({
+    ...options,
+    headers: {
+      ...(options.headers || {}),
+      ...(auth && auth.data ? { 'Authorization': `Bearer ${auth.data.access_token}` } : {}),
+    },
+  });
+  try {
+    if (auth && auth.expired && auth.refreshAccessToken) await auth.refreshAccessToken();
+  } catch (e) { /* fall through and let the request report the failure */ }
+  let resp = await fetch(url, withAuth());
+  if (resp.status === 401 && auth && auth.refreshAccessToken) {
+    try {
+      await auth.refreshAccessToken();
+      resp = await fetch(url, withAuth());
+    } catch (e) { /* keep the original 401 response */ }
+  }
+  return resp;
+}
 
 // Global query queue to prevent multiple cards from overwhelming the serial device
 const VDAMatrixQueryQueue = {
@@ -143,16 +168,123 @@ class VDAIRRemoteCard extends HTMLElement {
     this._channelDigitDelay = 200; // ms between each digit
     // Bind the event handler so we can remove it later
     this._onFavoritesUpdated = this._onFavoritesUpdated.bind(this);
+    // Press tracking: a full re-render replaces every button, which swallows
+    // the tap in progress. Hold renders back until the press is finished.
+    this._pointerActive = false;
+    this._pointerDownAt = 0;
+    this._renderPending = false;
+    this._renderFlushTimer = null;
+    this._pressedBtn = null;
+    this._sentTimer = null;
+    this._nextSendAt = 0;
+    this._lastPressKey = null;
+    this._lastPressAt = 0;
+    this._onPointerDown = this._onPointerDown.bind(this);
+    this._onPointerUp = this._onPointerUp.bind(this);
+    this.shadowRoot.addEventListener('pointerdown', this._onPointerDown, true);
+  }
+
+  _onPointerDown(e) {
+    const path = e.composedPath ? e.composedPath() : [];
+    const btn = path.find(el => el && el.tagName === 'BUTTON') || null;
+    // Only buttons hold renders back; dropdowns and text fields never do
+    // (a native dropdown may not report its release at all).
+    if (!btn) return;
+    this._pressedBtn = btn;
+    this._pointerActive = true;
+    this._pointerDownAt = Date.now();
+    if (this._renderFlushTimer) {
+      clearTimeout(this._renderFlushTimer);
+      this._renderFlushTimer = null;
+    }
+  }
+
+  _onPointerUp() {
+    if (!this._pointerActive) return;
+    this._pointerActive = false;
+    this._scheduleRenderFlush();
+  }
+
+  _scheduleRenderFlush() {
+    if (this._renderFlushTimer) clearTimeout(this._renderFlushTimer);
+    // Wait just long enough for the click that follows the release to be
+    // delivered to the button before rebuilding anything.
+    this._renderFlushTimer = setTimeout(() => {
+      this._renderFlushTimer = null;
+      if (this._renderPending && !this._isPressing()) {
+        this._renderPending = false;
+        this._renderNow();
+      }
+    }, 60);
+  }
+
+  _isPressing() {
+    // Safety valve: never let a missed release block rendering for long
+    return this._pointerActive && (Date.now() - this._pointerDownAt) < 10000;
+  }
+
+  _render() {
+    if (this._isPressing() || this._renderFlushTimer) {
+      this._renderPending = true;
+      if (!this._isPressing() && !this._renderFlushTimer) this._scheduleRenderFlush();
+      return;
+    }
+    this._renderPending = false;
+    this._renderNow();
+  }
+
+  // Show "sent" feedback by updating the existing elements in place.
+  _flashSent(key) {
+    this._lastSent = key;
+    const btn = this._pressedBtn;
+    if (btn && btn.isConnected && (Date.now() - this._pointerDownAt) < 600) {
+      btn.classList.add('sent');
+    }
+    this._updateToast(key, false);
+    if (this._sentTimer) clearTimeout(this._sentTimer);
+    this._sentTimer = setTimeout(() => {
+      this._sentTimer = null;
+      if (this._lastSent !== key) return;
+      this._lastSent = null;
+      this.shadowRoot.querySelectorAll('.sent').forEach(el => el.classList.remove('sent'));
+      if (!this._isHolding) this._updateToast(null, false);
+    }, 1000);
+  }
+
+  // True when the same button fires twice within 150ms (double-click / bounce).
+  _isBounce(key) {
+    const now = Date.now();
+    const bounce = this._lastPressKey === key && (now - this._lastPressAt) < 150;
+    this._lastPressKey = key;
+    this._lastPressAt = now;
+    return bounce;
+  }
+
+  // Keep at least 150ms between commands without dropping any: a command
+  // that arrives too soon is delayed slightly instead of being ignored.
+  async _paceSend() {
+    const now = Date.now();
+    const at = Math.max(now, this._nextSendAt || 0);
+    if (at - now > 1500) return false; // far too many queued; don't fire a late burst
+    this._nextSendAt = at + 150;
+    this._lastSendTime = at;
+    if (at > now) await new Promise(r => setTimeout(r, at - now));
+    return true;
   }
 
   connectedCallback() {
     // Listen for favorites updates from other cards
     window.addEventListener('vda-favorites-updated', this._onFavoritesUpdated);
+    window.addEventListener('pointerup', this._onPointerUp, true);
+    window.addEventListener('pointercancel', this._onPointerUp, true);
   }
 
   disconnectedCallback() {
     // Clean up event listener
     window.removeEventListener('vda-favorites-updated', this._onFavoritesUpdated);
+    window.removeEventListener('pointerup', this._onPointerUp, true);
+    window.removeEventListener('pointercancel', this._onPointerUp, true);
+    this._pointerActive = false;
     // Stop power state polling
     this._stopStatePolling();
   }
@@ -247,23 +379,23 @@ class VDAIRRemoteCard extends HTMLElement {
       // Use global cache - only first card makes actual API calls, others get cached data
       const [groupsData, devicesData, serialData, haData, channelPresetsData] = await Promise.all([
         VDADataCache.fetch('device_groups', async () => {
-          const resp = await fetch('/api/vda_ir_control/device_groups', { headers: authHeader });
+          const resp = await vdaFetch(this._hass, '/api/vda_ir_control/device_groups', { headers: authHeader });
           return resp.ok ? resp.json() : { groups: [] };
         }),
         VDADataCache.fetch('devices', async () => {
-          const resp = await fetch('/api/vda_ir_control/devices', { headers: authHeader });
+          const resp = await vdaFetch(this._hass, '/api/vda_ir_control/devices', { headers: authHeader });
           return resp.ok ? resp.json() : { devices: [] };
         }),
         VDADataCache.fetch('serial_devices', async () => {
-          const resp = await fetch('/api/vda_ir_control/serial_devices', { headers: authHeader });
+          const resp = await vdaFetch(this._hass, '/api/vda_ir_control/serial_devices', { headers: authHeader });
           return resp.ok ? resp.json() : { devices: [] };
         }),
         VDADataCache.fetch('ha_devices', async () => {
-          const resp = await fetch('/api/vda_ir_control/ha_devices', { headers: authHeader });
+          const resp = await vdaFetch(this._hass, '/api/vda_ir_control/ha_devices', { headers: authHeader });
           return resp.ok ? resp.json() : { devices: [] };
         }),
         VDADataCache.fetch('channel_presets', async () => {
-          const resp = await fetch('/api/vda_ir_control/channel_presets', { headers: authHeader });
+          const resp = await vdaFetch(this._hass, '/api/vda_ir_control/channel_presets', { headers: authHeader });
           return resp.ok ? resp.json() : { channels: [] };
         }),
       ]);
@@ -347,7 +479,7 @@ class VDAIRRemoteCard extends HTMLElement {
       // Load serial device commands (need to fetch individual device for full command data)
       if (this._isSerialDevice && this._serialDevice) {
         try {
-          const detailResp = await fetch(`/api/vda_ir_control/serial_devices/${encodeURIComponent(this._serialDevice.device_id)}`, {
+          const detailResp = await vdaFetch(this._hass, `/api/vda_ir_control/serial_devices/${encodeURIComponent(this._serialDevice.device_id)}`, {
             headers: authHeader,
           });
           if (detailResp.ok) {
@@ -376,7 +508,7 @@ class VDAIRRemoteCard extends HTMLElement {
           const matrixDevices = serialDevices.filter(d => d.device_type === 'hdmi_matrix');
           for (const matrix of matrixDevices) {
             // Fetch full matrix details to get device_id assignments
-            const matrixDetailResp = await fetch(`/api/vda_ir_control/serial_devices/${encodeURIComponent(matrix.device_id)}`, {
+            const matrixDetailResp = await vdaFetch(this._hass, `/api/vda_ir_control/serial_devices/${encodeURIComponent(matrix.device_id)}`, {
               headers: authHeader,
             });
             if (matrixDetailResp.ok) {
@@ -468,7 +600,7 @@ class VDAIRRemoteCard extends HTMLElement {
         ? `/api/vda_ir_control/network_devices/${matrixId}`
         : `/api/vda_ir_control/serial_devices/${matrixId}`;
 
-      const matrixResp = await fetch(endpoint, {
+      const matrixResp = await vdaFetch(this._hass, endpoint, {
         headers: { 'Authorization': `Bearer ${this._hass.auth.data.access_token}` },
       });
 
@@ -554,7 +686,7 @@ class VDAIRRemoteCard extends HTMLElement {
   async _loadMatrixForSerialDevice(matrixId, authHeader) {
     // Load matrix details for a serial device that's connected to a matrix output
     try {
-      const matrixResp = await fetch(`/api/vda_ir_control/serial_devices/${encodeURIComponent(matrixId)}`, {
+      const matrixResp = await vdaFetch(this._hass, `/api/vda_ir_control/serial_devices/${encodeURIComponent(matrixId)}`, {
         headers: authHeader,
       });
 
@@ -679,7 +811,7 @@ class VDAIRRemoteCard extends HTMLElement {
 
     if (profileId.startsWith('builtin:')) {
       // Fetch builtin profile
-      const resp = await fetch(`/api/vda_ir_control/builtin_profiles/${profileId.substring(8)}`, {
+      const resp = await vdaFetch(this._hass, `/api/vda_ir_control/builtin_profiles/${profileId.substring(8)}`, {
         headers: {
           'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
         },
@@ -692,7 +824,7 @@ class VDAIRRemoteCard extends HTMLElement {
       }
     } else {
       // Fetch custom profile
-      const resp = await fetch(`/api/vda_ir_control/profiles/${profileId}`, {
+      const resp = await vdaFetch(this._hass, `/api/vda_ir_control/profiles/${profileId}`, {
         headers: {
           'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
         },
@@ -750,7 +882,7 @@ class VDAIRRemoteCard extends HTMLElement {
 
       // Load commands for this HA device family
       try {
-        const resp = await fetch(`/api/vda_ir_control/ha_devices/${haDevice.device_id}/commands`, {
+        const resp = await vdaFetch(this._hass, `/api/vda_ir_control/ha_devices/${haDevice.device_id}/commands`, {
           headers: { 'Authorization': `Bearer ${this._hass.auth.data.access_token}` },
         });
         if (resp.ok) {
@@ -781,7 +913,7 @@ class VDAIRRemoteCard extends HTMLElement {
 
     try {
       if (profileId.startsWith('builtin:')) {
-        const resp = await fetch(`/api/vda_ir_control/builtin_profiles/${profileId.substring(8)}`, {
+        const resp = await vdaFetch(this._hass, `/api/vda_ir_control/builtin_profiles/${profileId.substring(8)}`, {
           headers: { 'Authorization': `Bearer ${this._hass.auth.data.access_token}` },
         });
         if (resp.ok) {
@@ -790,7 +922,7 @@ class VDAIRRemoteCard extends HTMLElement {
           this._sourceDeviceType = profile.device_type;
         }
       } else {
-        const resp = await fetch(`/api/vda_ir_control/profiles/${profileId}`, {
+        const resp = await vdaFetch(this._hass, `/api/vda_ir_control/profiles/${profileId}`, {
           headers: { 'Authorization': `Bearer ${this._hass.auth.data.access_token}` },
         });
         if (resp.ok) {
@@ -861,7 +993,7 @@ class VDAIRRemoteCard extends HTMLElement {
     return cmd.name;
   }
 
-  _render() {
+  _renderNow() {
     const deviceName = this._config.name || (this._device ? this._device.name : 'Unknown Device');
     const deviceIcon = this._getDeviceIcon();
     const quickButtons = this._getQuickButtons();
@@ -962,8 +1094,20 @@ class VDAIRRemoteCard extends HTMLElement {
         .quick-btn[data-command="volume_up"] .vol-icon .wave1,
         .quick-btn[data-command="volume_up"] .vol-icon .wave2 { opacity: 1; }
         .quick-btn[data-command="volume_down"] .vol-icon .wave1 { opacity: 1; }
-        .quick-btn:hover {
-          transform: scale(1.1);
+        button {
+          touch-action: manipulation;
+          -webkit-tap-highlight-color: transparent;
+          -webkit-user-select: none;
+          user-select: none;
+        }
+        .btn.sent {
+          background: var(--success-color, #4caf50) !important;
+          color: white !important;
+        }
+        @media (hover: hover) {
+          .quick-btn:hover {
+            transform: scale(1.1);
+          }
         }
         .quick-btn:active {
           transform: scale(0.95);
@@ -1136,6 +1280,8 @@ class VDAIRRemoteCard extends HTMLElement {
           display: flex;
           align-items: center;
           gap: 10px;
+          height: 40px;
+          overflow: hidden;
           padding: 10px 0;
           border-top: 1px solid var(--divider-color, rgba(255,255,255,0.1));
           margin-top: 8px;
@@ -1170,6 +1316,9 @@ class VDAIRRemoteCard extends HTMLElement {
         .now-playing-channel-compact {
           font-size: 11px;
           color: var(--secondary-text-color);
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
         }
         .remote-section {
           background: rgba(255, 255, 255, 0.08);
@@ -1920,12 +2069,21 @@ class VDAIRRemoteCard extends HTMLElement {
           50% { transform: scale(1.1); }
         }
         .group-status {
+          /* Floats over the card so the result message never resizes it */
+          position: absolute;
+          left: 8px;
+          right: 8px;
+          bottom: 4px;
+          z-index: 2;
+          pointer-events: none;
           font-size: 11px;
           text-align: center;
-          margin-top: 8px;
-          padding: 6px;
+          padding: 4px 6px;
           border-radius: 6px;
           background: var(--secondary-background-color);
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
         }
         .group-power-overlay {
           position: absolute;
@@ -2393,8 +2551,7 @@ class VDAIRRemoteCard extends HTMLElement {
         btn.addEventListener('click', async () => {
           const deviceId = btn.dataset.outputDeviceId;
           const deviceType = btn.dataset.outputDeviceType;
-          this._lastSent = 'power_output_' + deviceId;
-          this._render();
+          this._flashSent('power_output_' + deviceId);
           try {
             if (deviceType === 'serial') {
               // Send power_on command to serial device
@@ -2412,15 +2569,13 @@ class VDAIRRemoteCard extends HTMLElement {
           } catch (e) {
             console.error('Failed to send power command:', e);
           }
-          setTimeout(() => { this._lastSent = null; this._render(); }, 1000);
         });
       });
       // TV device power buttons (from tv_devices config)
       this.shadowRoot.querySelectorAll('[data-tv-device-id]').forEach(btn => {
         btn.addEventListener('click', async () => {
           const tvDeviceId = btn.dataset.tvDeviceId;
-          this._lastSent = 'power_tv_' + tvDeviceId;
-          this._render();
+          this._flashSent('power_tv_' + tvDeviceId);
           try {
             await this._hass.callService('vda_ir_control', 'send_command', {
               device_id: tvDeviceId,
@@ -2429,7 +2584,6 @@ class VDAIRRemoteCard extends HTMLElement {
           } catch (e) {
             console.error('Failed to send TV power command:', e);
           }
-          setTimeout(() => { this._lastSent = null; this._render(); }, 1000);
         });
       });
     }
@@ -2499,15 +2653,11 @@ class VDAIRRemoteCard extends HTMLElement {
             if (tvDeviceId) {
               // Send to specific TV device (from tv_devices config)
               this._sendCommandToDevice(command, tvDeviceId);
-              this._lastSent = 'power_tv_' + tvDeviceId;
-              this._render();
-              setTimeout(() => { this._lastSent = null; this._render(); }, 1000);
+              this._flashSent('power_tv_' + tvDeviceId);
             } else if (targetDeviceId) {
               // Send to specific device (e.g., additional TV on same output)
               this._sendCommandToDevice(command, targetDeviceId);
-              this._lastSent = command + '_' + targetDeviceId;
-              this._render();
-              setTimeout(() => { this._lastSent = null; this._render(); }, 1000);
+              this._flashSent(command + '_' + targetDeviceId);
             } else if (isSource && this._sourceDevice) {
               // Send to source device
               this._sendCommandToDevice(command, this._sourceDevice.device_id);
@@ -3156,29 +3306,15 @@ class VDAIRRemoteCard extends HTMLElement {
   async _sendCommand(command) {
     if (!this._device) return;
 
-    // Debounce - prevent rapid fire commands
-    const now = Date.now();
-    if (this._lastSendTime && now - this._lastSendTime < 150) {
-      return; // Ignore if less than 150ms since last command
-    }
-    this._lastSendTime = now;
+    if (this._isBounce('ir:' + command)) return;
+    this._flashSent(command);
 
     try {
+      if (!(await this._paceSend())) return;
       await this._hass.callService('vda_ir_control', 'send_command', {
         device_id: this._device.device_id,
         command: command,
       });
-
-      this._lastSent = command;
-      this._render();
-
-      // Clear indicator after 1s
-      setTimeout(() => {
-        if (this._lastSent === command) {
-          this._lastSent = null;
-          this._render();
-        }
-      }, 1000);
     } catch (e) {
       console.error('Failed to send command:', e);
     }
@@ -3303,7 +3439,7 @@ class VDAIRRemoteCard extends HTMLElement {
 
     try {
       // Save to global channel presets (shared across ALL DTV sources)
-      const response = await fetch('/api/vda_ir_control/channel_presets', {
+      const response = await vdaFetch(this._hass, '/api/vda_ir_control/channel_presets', {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
@@ -3317,7 +3453,7 @@ class VDAIRRemoteCard extends HTMLElement {
         this._globalChannelPresets = channels;
         this._editingChannels = [];
         // Clear cache so other cards refresh when they next load
-        VDADataCache.clear('channel_presets');
+        VDADataCache.invalidate('channel_presets');
         // Notify other cards that favorites were updated
         window.dispatchEvent(new CustomEvent('vda-favorites-updated', { detail: { channels } }));
         // Re-render to show the updated favorites
@@ -3333,29 +3469,15 @@ class VDAIRRemoteCard extends HTMLElement {
   async _sendSerialCommand(commandId) {
     if (!this._serialDevice) return;
 
-    // Debounce - prevent rapid fire commands
-    const now = Date.now();
-    if (this._lastSendTime && now - this._lastSendTime < 150) {
-      return;
-    }
-    this._lastSendTime = now;
+    if (this._isBounce('serial:' + commandId)) return;
+    this._flashSent(commandId);
 
     try {
+      if (!(await this._paceSend())) return;
       await this._hass.callService('vda_ir_control', 'send_serial_command', {
         device_id: this._serialDevice.device_id,
         command_id: commandId,
       });
-
-      this._lastSent = commandId;
-      this._render();
-
-      // Clear indicator after 1s
-      setTimeout(() => {
-        if (this._lastSent === commandId) {
-          this._lastSent = null;
-          this._render();
-        }
-      }, 1000);
     } catch (e) {
       console.error('Failed to send serial command:', e);
     }
@@ -3365,7 +3487,7 @@ class VDAIRRemoteCard extends HTMLElement {
   async _fetchSerialDeviceState() {
     if (!this._serialDevice) return null;
     try {
-      const resp = await fetch(`/api/vda_ir_control/serial_devices/${encodeURIComponent(this._serialDevice.device_id)}/state`, {
+      const resp = await vdaFetch(this._hass, `/api/vda_ir_control/serial_devices/${encodeURIComponent(this._serialDevice.device_id)}/state`, {
         headers: { 'Authorization': `Bearer ${this._hass.auth.data.access_token}` },
       });
       if (resp.ok) {
@@ -3396,9 +3518,15 @@ class VDAIRRemoteCard extends HTMLElement {
       });
       // Wait a moment for device to respond
       await new Promise(r => setTimeout(r, 500));
-      // Fetch the updated state
-      this._serialDeviceState = await this._fetchSerialDeviceState();
-      this._render();
+      // Fetch the updated state; rebuild only when something actually changed
+      const prevState = this._serialDeviceState;
+      const nextState = await this._fetchSerialDeviceState();
+      this._serialDeviceState = nextState;
+      if (!prevState || !nextState ||
+          prevState.power !== nextState.power ||
+          prevState.connected !== nextState.connected) {
+        this._render();
+      }
     } catch (e) {
       console.error('Failed to query power state:', e);
     } finally {
@@ -3438,16 +3566,9 @@ class VDAIRRemoteCard extends HTMLElement {
         device_id: this._serialDevice.device_id,
         command_id: commandId,
       });
-      this._lastSent = commandId;
-      this._render();
+      this._flashSent(commandId);
       // Query state after sending power command (wait for device to change state)
-      setTimeout(async () => {
-        await this._queryPowerState();
-        if (this._lastSent === commandId) {
-          this._lastSent = null;
-          this._render();
-        }
-      }, 2000);
+      setTimeout(() => { this._queryPowerState(); }, 2000);
     } catch (e) {
       console.error('Failed to send serial power command:', e);
     }
@@ -3564,29 +3685,15 @@ class VDAIRRemoteCard extends HTMLElement {
   async _sendHARemoteCommand(command) {
     if (!this._sourceDevice || !this._sourceIsHADevice || !this._sourceDevice.entity_id) return;
 
-    // Debounce - prevent rapid fire commands
-    const now = Date.now();
-    if (this._lastSendTime && now - this._lastSendTime < 150) {
-      return;
-    }
-    this._lastSendTime = now;
+    if (this._isBounce('ha:' + command)) return;
+    this._flashSent(command);
 
     try {
+      if (!(await this._paceSend())) return;
       await this._hass.callService('remote', 'send_command', {
         entity_id: this._sourceDevice.entity_id,
         command: command,
       });
-
-      this._lastSent = command;
-      this._render();
-
-      // Clear indicator after 1s
-      setTimeout(() => {
-        if (this._lastSent === command) {
-          this._lastSent = null;
-          this._render();
-        }
-      }, 1000);
     } catch (e) {
       console.error('Failed to send HA remote command:', e);
     }
@@ -3605,7 +3712,7 @@ class VDAIRRemoteCard extends HTMLElement {
 
     try {
       // Use the new matrix routing API that handles template and updates sensor state
-      const resp = await fetch(`/api/vda_ir_control/matrix/${encodeURIComponent(matrixId)}/route`, {
+      const resp = await vdaFetch(this._hass, `/api/vda_ir_control/matrix/${encodeURIComponent(matrixId)}/route`, {
         method: 'POST',
         headers: {
           'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
@@ -3646,7 +3753,7 @@ class VDAIRRemoteCard extends HTMLElement {
     this._render();
 
     try {
-      const resp = await fetch(`/api/vda_ir_control/device_groups/${this._deviceGroup.group_id}/power`, {
+      const resp = await vdaFetch(this._hass, `/api/vda_ir_control/device_groups/${this._deviceGroup.group_id}/power`, {
         method: 'POST',
         headers: {
           'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
@@ -3682,14 +3789,11 @@ class VDAIRRemoteCard extends HTMLElement {
   async _sendCommandToDevice(command, deviceId) {
     if (!deviceId) return;
 
-    // Debounce
-    const now = Date.now();
-    if (this._lastSendTime && now - this._lastSendTime < 150) {
-      return;
-    }
-    this._lastSendTime = now;
+    if (this._isBounce('dev:' + deviceId + ':' + command)) return;
+    this._flashSent(command);
 
     try {
+      if (!(await this._paceSend())) return;
       // Check if this is an HA device
       const isHADevice = this._sourceIsHADevice && this._sourceDevice?.device_id === deviceId;
 
@@ -3706,16 +3810,6 @@ class VDAIRRemoteCard extends HTMLElement {
           command: command,
         });
       }
-
-      this._lastSent = command;
-      this._render();
-
-      setTimeout(() => {
-        if (this._lastSent === command) {
-          this._lastSent = null;
-          this._render();
-        }
-      }, 1000);
     } catch (e) {
       console.error('Failed to send command to device:', e);
     }
@@ -3737,7 +3831,7 @@ class VDAIRRemoteCard extends HTMLElement {
         const outputNum = parseInt(this._device.matrix_port, 10);
         console.log('Matrix routing via API - input:', inputNum, 'output:', outputNum);
 
-        const resp = await fetch(`/api/vda_ir_control/matrix/${encodeURIComponent(matrixId)}/route`, {
+        const resp = await vdaFetch(this._hass, `/api/vda_ir_control/matrix/${encodeURIComponent(matrixId)}/route`, {
           method: 'POST',
           headers: {
             'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
@@ -3984,7 +4078,13 @@ class VDAIRRemoteCard extends HTMLElement {
 
   _renderCompactNowPlaying() {
     const nowPlaying = this._getNowPlayingInfo();
-    if (!nowPlaying) return '';
+    if (!nowPlaying) {
+      // Keep the strip's space when this source can report what's playing,
+      // so the buttons below don't jump when the title comes and goes.
+      return (this._sourceIsHADevice && this._sourceMediaPlayerEntity)
+        ? '<div class="now-playing-compact now-playing-empty"></div>'
+        : '';
+    }
 
     return `
       <div class="now-playing-compact">
@@ -4130,9 +4230,9 @@ class VDAIRRemoteCardEditor extends HTMLElement {
 
       // Load all device types in parallel
       const [devicesResp, groupsResp, serialResp] = await Promise.all([
-        fetch('/api/vda_ir_control/devices', { headers: authHeader }),
-        fetch('/api/vda_ir_control/device_groups', { headers: authHeader }),
-        fetch('/api/vda_ir_control/serial_devices', { headers: authHeader }),
+        vdaFetch(this._hass, '/api/vda_ir_control/devices', { headers: authHeader }),
+        vdaFetch(this._hass, '/api/vda_ir_control/device_groups', { headers: authHeader }),
+        vdaFetch(this._hass, '/api/vda_ir_control/serial_devices', { headers: authHeader }),
       ]);
 
       if (devicesResp.ok) {
@@ -4200,7 +4300,7 @@ class VDAIRRemoteCardEditor extends HTMLElement {
         ? `/api/vda_ir_control/builtin_profiles/${profileId.replace('builtin:', '')}`
         : `/api/vda_ir_control/profiles/${profileId}`;
 
-      const resp = await fetch(endpoint, {
+      const resp = await vdaFetch(this._hass, endpoint, {
         headers: {
           'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
         },
@@ -4381,4 +4481,4 @@ window.customCards.push({
   documentationURL: 'https://github.com/vda-solutions/vda-ir-control',
 });
 
-console.info('%c VDA IR REMOTE CARD %c v1.9.21 ', 'color:#fff;background:#03a9f4;font-weight:700', 'color:#03a9f4;background:#222');
+console.info('%c VDA IR REMOTE CARD %c v1.9.22 ', 'color:#fff;background:#03a9f4;font-weight:700', 'color:#03a9f4;background:#222');
