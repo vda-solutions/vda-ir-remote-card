@@ -150,6 +150,15 @@ Large buttons with visual feedback make it easy to use on tablets and phones. Al
 
 ## Changelog
 
+### v1.9.22
+- Button presses respond instantly: feedback is shown in place instead of rebuilding the card, and taps are no longer swallowed by re-renders
+- Commands pressed in quick succession are spaced out instead of silently dropped (fixes missing channel digits)
+- Buttons no longer shift: the now-playing strip keeps its space and the group power message floats over the card
+- Projector cards only redraw when the polled power state changes
+- Stacked layout for phones and portrait tablets (landscape tablet layout unchanged)
+- Expired access tokens are refreshed before API calls, with one retry on 401
+- Fixed saving favourites (called a cache method that did not exist)
+
 ### v1.9.21
 - Serial devices with `query_power` no longer show a single power button hardwired to `power_on`
   when live power state is unavailable — the no-state, disconnected, and unknown cases now render
